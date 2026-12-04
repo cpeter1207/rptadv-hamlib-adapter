@@ -24,6 +24,7 @@ pub use rig::*;
 mod catalog;
 pub use catalog::*;
 mod ffi;
+mod serial_models;
 pub use ffi::rptadv_hamlib_api_v1;
 
 #[cfg(test)]

@@ -1,7 +1,11 @@
 //! Exact C records; native handles and native enum layouts stay private.
 
-use crate::{Error, Rig, Setting, model_names};
-use std::{ffi::c_void, mem, ptr, slice, str};
+use crate::{
+    Error, ModelControls, ModelSerialOptions, Rig, Setting, model_names,
+    rig::{ModelMetadata, model_metadata},
+    serial_models::{self, SerialRig},
+};
+use std::{ffi::c_void, mem, ptr, slice, str, sync::OnceLock};
 
 /// Borrowed UTF-8 span; output spans reference immutable static strings.
 #[repr(C)]
@@ -123,30 +127,183 @@ fn aligned<T>(pointer: *const T) -> bool {
     !pointer.is_null() && pointer.is_aligned()
 }
 
-unsafe fn owner<'a>(context: *mut c_void) -> Result<&'a mut Rig, Error> {
-    if !aligned(context.cast::<Rig>()) {
+enum Owner {
+    Stock(Rig),
+    Supplemental(Box<SerialRig>),
+}
+
+impl Owner {
+    fn stock(&mut self) -> Result<&mut Rig, Error> {
+        match self {
+            Self::Stock(rig) => Ok(rig),
+            Self::Supplemental(_) => Err(serial_models::UNSUPPORTED),
+        }
+    }
+
+    fn catalog(&self) -> Result<Vec<crate::SettingInfo>, Error> {
+        match self {
+            Self::Stock(rig) => rig.catalog(),
+            Self::Supplemental(rig) => Ok(rig.catalog()),
+        }
+    }
+}
+
+unsafe fn owner<'a>(context: *mut c_void) -> Result<&'a mut Owner, Error> {
+    if !aligned(context.cast::<Owner>()) {
         return Err(Error::InvalidState);
     }
     // SAFETY: caller exclusively lends the live opaque handle returned by open.
-    let rig = unsafe { &mut *context.cast::<Rig>() };
-    rig.pointer()?;
-    Ok(rig)
+    let owner = unsafe { &mut *context.cast::<Owner>() };
+    match owner {
+        Owner::Stock(rig) => {
+            rig.pointer()?;
+        }
+        Owner::Supplemental(rig) => rig.check_owner()?,
+    }
+    Ok(owner)
+}
+
+struct ModelEntry {
+    name: &'static str,
+    metadata: OnceLock<Result<ModelMetadata, Error>>,
+}
+
+impl ModelEntry {
+    fn metadata(&self) -> Result<&ModelMetadata, Error> {
+        self.metadata
+            .get_or_init(|| {
+                if let Some(metadata) = serial_models::model_metadata(self.name) {
+                    return Ok(metadata);
+                }
+                model_metadata(self.name)
+            })
+            .as_ref()
+            .map_err(|error| *error)
+    }
+}
+
+fn models() -> &'static [ModelEntry] {
+    static MODELS: OnceLock<Vec<ModelEntry>> = OnceLock::new();
+    MODELS.get_or_init(|| {
+        let mut names = model_names();
+        for name in serial_models::NAMES {
+            if !names.contains(name) {
+                names.push(name);
+            }
+        }
+        names
+            .into_iter()
+            .map(|name| ModelEntry {
+                name,
+                metadata: OnceLock::new(),
+            })
+            .collect()
+    })
 }
 
 extern "C" fn model_count() -> usize {
-    model_names().len()
+    models().len()
+}
+
+/// Return 1 for a serial model, 0 for other transports, or a negative adapter error.
+#[unsafe(no_mangle)]
+pub extern "C" fn rptadv_hamlib_model_uses_serial_v1(index: usize) -> i32 {
+    let Some(entry) = models().get(index) else {
+        return -1003;
+    };
+    match entry.metadata() {
+        Ok(metadata) => i32::from(metadata.serial_options.is_some()),
+        Err(error) => code(Err(error)),
+    }
+}
+
+/// Look up a DSO-lifetime display label using the ABI-1 model catalog index.
+///
+/// # Safety
+/// A non-null aligned output must point to a complete writable record.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rptadv_hamlib_model_display_name_v1(
+    index: usize,
+    out: *mut StringSpan,
+) -> i32 {
+    if !aligned(out) {
+        return -1003;
+    }
+    let Some(entry) = models().get(index) else {
+        return 1;
+    };
+    match entry.metadata() {
+        Ok(metadata) => {
+            // SAFETY: caller supplies one aligned writable output record.
+            unsafe { out.write(StringSpan::from_static(&metadata.label)) };
+            0
+        }
+        Err(error) => code(Err(error)),
+    }
+}
+
+/// Copy registered serial metadata for the ABI-1 model catalog index.
+///
+/// # Safety
+/// A non-null aligned output must point to a complete writable record.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rptadv_hamlib_model_serial_options_v1(
+    index: usize,
+    out: *mut ModelSerialOptions,
+) -> i32 {
+    if !aligned(out) {
+        return -1003;
+    }
+    let Some(entry) = models().get(index) else {
+        return 1;
+    };
+    match entry.metadata() {
+        Ok(metadata) => {
+            let Some(options) = metadata.serial_options else {
+                return 1;
+            };
+            // SAFETY: caller supplies one aligned writable output record.
+            unsafe { out.write(options) };
+            0
+        }
+        Err(error) => code(Err(error)),
+    }
+}
+
+/// Read the conservative static capability mask without opening the physical rig.
+///
+/// # Safety
+/// A non-null aligned output must point to a complete writable record.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rptadv_hamlib_model_controls_v1(
+    index: usize,
+    out: *mut ModelControls,
+) -> i32 {
+    if !aligned(out) {
+        return -1003;
+    }
+    let Some(entry) = models().get(index) else {
+        return 1;
+    };
+    match entry.metadata() {
+        Ok(metadata) => {
+            // SAFETY: caller supplies one aligned writable controls record.
+            unsafe { out.write(metadata.controls) };
+            0
+        }
+        Err(error) => code(Err(error)),
+    }
 }
 
 unsafe extern "C" fn model_name(index: usize, out: *mut StringSpan) -> i32 {
     if !aligned(out) {
         return -1003;
     }
-    let names = model_names();
-    let Some(name) = names.get(index) else {
+    let Some(entry) = models().get(index) else {
         return 1;
     };
     // SAFETY: caller supplies a complete aligned output record.
-    unsafe { out.write(StringSpan::from_static(name)) };
+    unsafe { out.write(StringSpan::from_static(entry.name)) };
     0
 }
 
@@ -191,22 +348,30 @@ unsafe extern "C" fn open(config: *const Config, out: *mut *mut c_void) -> i32 {
             ("retry", retries.as_str()),
             ("timeout_retry", read_retries.as_str()),
         ]);
-        let rig = Rig::open(unsafe { config.model.input()? }, &options)?;
+        let name = unsafe { config.model.input()? };
+        let rig = if serial_models::NAMES.contains(&name) {
+            Owner::Supplemental(Box::new(SerialRig::open(name, &options)?))
+        } else {
+            Owner::Stock(Rig::open(name, &options)?)
+        };
         unsafe { out.write(Box::into_raw(Box::new(rig)).cast()) };
         Ok(())
     })())
 }
 
 unsafe extern "C" fn close(context: *mut c_void) -> i32 {
-    code(unsafe { owner(context) }.and_then(Rig::close))
+    code((|| match unsafe { owner(context) }? {
+        Owner::Stock(rig) => rig.close(),
+        Owner::Supplemental(rig) => rig.close(),
+    })())
 }
 
 unsafe extern "C" fn destroy(context: *mut c_void) {
-    if !aligned(context.cast::<Rig>()) {
+    if !aligned(context.cast::<Owner>()) {
         return;
     }
     // SAFETY: caller returns the opaque allocation once, on its creating thread.
-    unsafe { drop(Box::from_raw(context.cast::<Rig>())) };
+    unsafe { drop(Box::from_raw(context.cast::<Owner>())) };
 }
 
 unsafe extern "C" fn setting(context: *mut c_void, index: usize, out: *mut SettingRecord) -> i32 {
@@ -273,7 +438,11 @@ unsafe extern "C" fn get(context: *mut c_void, selector: u32, out: *mut i64) -> 
         return -1003;
     }
     code((|| {
-        let value = unsafe { owner(context)? }.get(Setting::from_selector(selector)?)?;
+        let setting = Setting::from_selector(selector)?;
+        let value = match unsafe { owner(context)? } {
+            Owner::Stock(rig) => rig.get(setting)?,
+            Owner::Supplemental(rig) => rig.get(setting)?,
+        };
         unsafe { out.write(value) };
         Ok(())
     })())
@@ -281,7 +450,11 @@ unsafe extern "C" fn get(context: *mut c_void, selector: u32, out: *mut i64) -> 
 
 unsafe extern "C" fn set(context: *mut c_void, selector: u32, value: i64) -> i32 {
     code((|| {
-        unsafe { owner(context)? }.set(Setting::from_selector(selector)?, value)
+        let setting = Setting::from_selector(selector)?;
+        match unsafe { owner(context)? } {
+            Owner::Stock(rig) => rig.set(setting, value),
+            Owner::Supplemental(rig) => rig.set(setting, value),
+        }
     })())
 }
 
@@ -290,12 +463,19 @@ unsafe extern "C" fn transport_budget_ms(context: *mut c_void, out: *mut u64) ->
         return -1003;
     }
     code((|| {
-        unsafe { out.write(owner(context)?.transport_budget_ms()) };
+        let budget = match unsafe { owner(context)? } {
+            Owner::Stock(rig) => rig.transport_budget_ms(),
+            Owner::Supplemental(rig) => rig.budget()?,
+        };
+        unsafe { out.write(budget) };
         Ok(())
     })())
 }
 unsafe extern "C" fn set_mode_width(context: *mut c_void, mode: i64, width: u32) -> i32 {
-    code((|| unsafe { owner(context)? }.set_mode_width(mode, width))())
+    code((|| match unsafe { owner(context)? } {
+        Owner::Stock(rig) => rig.set_mode_width(mode, width),
+        Owner::Supplemental(rig) => rig.set_mode_width(mode, width),
+    })())
 }
 unsafe extern "C" fn set_split_vfos(
     context: *mut c_void,
@@ -307,12 +487,16 @@ unsafe extern "C" fn set_split_vfos(
         return -1003;
     }
     code((|| {
-        unsafe { owner(context)? }.set_split_vfos(receive, enabled != 0, transmit)
+        unsafe { owner(context)? }
+            .stock()?
+            .set_split_vfos(receive, enabled != 0, transmit)
     })())
 }
 unsafe extern "C" fn set_split_mode_width(context: *mut c_void, mode: i64, width: u32) -> i32 {
     code((|| {
-        unsafe { owner(context)? }.set_split_mode_width(mode, width)
+        unsafe { owner(context)? }
+            .stock()?
+            .set_split_mode_width(mode, width)
     })())
 }
 unsafe extern "C" fn get_power_mw(
@@ -325,7 +509,9 @@ unsafe extern "C" fn get_power_mw(
         return -1003;
     }
     code((|| {
-        let value = unsafe { owner(context)? }.get_power_mw(transmit_hz, mode)?;
+        let value = unsafe { owner(context)? }
+            .stock()?
+            .get_power_mw(transmit_hz, mode)?;
         // SAFETY: the caller supplies one aligned writable scalar.
         unsafe { out.write(value) };
         Ok(())
@@ -338,7 +524,9 @@ unsafe extern "C" fn set_power_mw(
     mode: i64,
 ) -> i32 {
     code((|| {
-        unsafe { owner(context)? }.set_power_mw(power, transmit_hz, mode)
+        unsafe { owner(context)? }
+            .stock()?
+            .set_power_mw(power, transmit_hz, mode)
     })())
 }
 
@@ -354,7 +542,10 @@ unsafe extern "C" fn range(
     if unsafe { (*out).struct_size } != mem::size_of::<RangeRecord>() {
         return -1003;
     }
-    let ranges = match unsafe { owner(context) }.and_then(|rig| rig.coverage(transmit != 0)) {
+    let ranges = match unsafe { owner(context) }.and_then(|owner| match owner {
+        Owner::Stock(rig) => rig.coverage(transmit != 0),
+        Owner::Supplemental(rig) => Ok(rig.coverage()),
+    }) {
         Ok(value) => value,
         Err(error) => return code(Err(error)),
     };

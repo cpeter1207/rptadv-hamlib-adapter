@@ -2,7 +2,7 @@
 
 use crate::raw;
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     ptr::{self, NonNull},
     sync::{Mutex, Once},
 };
@@ -13,7 +13,7 @@ include!(concat!(env!("OUT_DIR"), "/models.rs"));
 // Only lifecycle operations use this lock; ordinary per-rig I/O and every
 // audio callback remain independent. Lifecycle may include bounded open I/O.
 static FRONTEND: Mutex<()> = Mutex::new(());
-static DEBUG_INIT: Once = Once::new();
+static INIT: Once = Once::new();
 
 /// Adapter failure without a secret-bearing configuration string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,148 @@ pub fn model_names() -> Vec<&'static str> {
         .filter(|(_, value)| *value != 0)
         .map(|(name, _)| *name)
         .collect()
+}
+
+// Every caller holds FRONTEND. Preloading once avoids asking a family to
+// re-register if a header exposes a model that this build omits.
+fn initialize_frontend() {
+    // SAFETY: both calls operate only on Hamlib's process-wide state under its owner lock.
+    INIT.call_once(|| unsafe {
+        raw::rig_set_debug(raw::RIG_DEBUG_NONE);
+        raw::rig_load_all_backends();
+    });
+}
+
+/// Fixed-width serial metadata returned by the optional ABI-1 catalog query.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ModelSerialOptions {
+    pub(crate) minimum_baud: u32,
+    pub(crate) maximum_baud: u32,
+    pub(crate) flags: u32,
+    pub(crate) default_baud: u32,
+    pub(crate) data_bits: u32,
+    pub(crate) stop_bits: u32,
+    pub(crate) parity: u32,
+    pub(crate) handshake: u32,
+}
+
+pub(crate) const SERIAL_EDITABLE_FRAMING: u32 = 1;
+pub(crate) const SERIAL_XCAT_OPTIONS: u32 = 2;
+pub(crate) const SERIAL_SA818_OPTIONS: u32 = 4;
+
+/// Model controls known before opening a device.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ModelControls {
+    pub(crate) modes: u64,
+    pub(crate) flags: u64,
+}
+
+pub(crate) struct ModelMetadata {
+    pub(crate) controls: ModelControls,
+    pub(crate) serial_options: Option<ModelSerialOptions>,
+    pub(crate) label: String,
+}
+
+pub(crate) fn model_metadata(name: &str) -> Result<ModelMetadata, Error> {
+    let id = MODELS
+        .iter()
+        .find(|(model, _)| *model == name)
+        .map(|(_, id)| *id)
+        .ok_or(Error::UnknownModel)?;
+    let _guard = FRONTEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    initialize_frontend();
+    // SAFETY: the startup registration retains static capabilities under FRONTEND.
+    let caps = unsafe { raw::rig_get_caps(id).as_ref() }.ok_or(Error::UnknownModel)?;
+    let label = [caps.mfg_name, caps.model_name]
+        .into_iter()
+        .filter_map(|value| {
+            // SAFETY: a compiled non-null capability label is a library-owned C string.
+            (!value.is_null())
+                .then(|| unsafe { CStr::from_ptr(value) }.to_str().ok())
+                .flatten()
+        })
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let native_modes = [
+        &caps.rx_range_list1,
+        &caps.rx_range_list2,
+        &caps.rx_range_list3,
+        &caps.rx_range_list4,
+        &caps.rx_range_list5,
+        &caps.tx_range_list1,
+        &caps.tx_range_list2,
+        &caps.tx_range_list3,
+        &caps.tx_range_list4,
+        &caps.tx_range_list5,
+    ]
+    .into_iter()
+    .flat_map(|ranges| ranges.iter())
+    .fold(0, |bits, range| bits | range.modes);
+    let modes = (1..=12)
+        .filter(|mode| {
+            crate::catalog::native_mode(*mode).is_ok_and(|mode| native_modes & mode != 0)
+        })
+        .fold(0, |bits, mode| bits | (1 << mode));
+    // SAFETY: parsing these immutable names does not open a physical rig.
+    let (power, strength) = unsafe {
+        (
+            raw::rig_parse_level(c"RFPOWER".as_ptr()),
+            raw::rig_parse_level(c"RAWSTR".as_ptr()),
+        )
+    };
+    let flags = [
+        caps.set_freq.is_some(),
+        caps.set_mode.is_some(),
+        caps.set_rptr_offs.is_some() || caps.set_split_freq.is_some(),
+        caps.set_ctcss_tone.is_some(),
+        caps.set_ctcss_sql.is_some(),
+        caps.set_dcs_code.is_some(),
+        caps.set_dcs_sql.is_some(),
+        caps.set_level.is_some() && caps.has_set_level & power != 0,
+        caps.set_channel.is_some() || caps.set_mem.is_some(),
+        caps.get_level.is_some() && caps.has_get_level & strength != 0,
+        caps.scan.is_some() && caps.scan_ops != 0,
+        caps.set_ptt.is_some(),
+    ]
+    .into_iter()
+    .enumerate()
+    .fold(0, |bits, (bit, available)| {
+        bits | (u64::from(available) << bit)
+    });
+    Ok(ModelMetadata {
+        controls: ModelControls { modes, flags },
+        serial_options: (caps.port_type == raw::RIG_PORT_SERIAL).then(|| {
+            let maximum_baud = u32::try_from(caps.serial_rate_max).unwrap_or(0);
+            ModelSerialOptions {
+                minimum_baud: u32::try_from(caps.serial_rate_min).unwrap_or(0),
+                maximum_baud,
+                flags: SERIAL_EDITABLE_FRAMING,
+                default_baud: maximum_baud,
+                data_bits: u32::try_from(caps.serial_data_bits).unwrap_or(u32::MAX),
+                stop_bits: u32::try_from(caps.serial_stop_bits).unwrap_or(u32::MAX),
+                parity: match caps.serial_parity {
+                    raw::RIG_PARITY_NONE => 0,
+                    raw::RIG_PARITY_ODD => 1,
+                    raw::RIG_PARITY_EVEN => 2,
+                    raw::RIG_PARITY_MARK => 3,
+                    raw::RIG_PARITY_SPACE => 4,
+                    _ => u32::MAX,
+                },
+                handshake: match caps.serial_handshake {
+                    raw::RIG_HANDSHAKE_NONE => 0,
+                    raw::RIG_HANDSHAKE_XONXOFF => 1,
+                    raw::RIG_HANDSHAKE_HARDWARE => 2,
+                    _ => u32::MAX,
+                },
+            }
+        }),
+        label: if label.is_empty() { name.into() } else { label },
+    })
 }
 
 pub(crate) fn status(result: i32) -> Result<(), Error> {
@@ -118,10 +260,11 @@ impl Rig {
             let _guard = FRONTEND
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // SAFETY: silence process-wide diagnostics before transport options can
-            // contain credentials. The adapter returns original numeric errors.
-            DEBUG_INIT.call_once(|| unsafe { raw::rig_set_debug(raw::RIG_DEBUG_NONE) });
-            // SAFETY: frontend initialization is serialized; id comes from installed headers.
+            initialize_frontend();
+            // SAFETY: the frontend lock covers registration and initialization.
+            if unsafe { raw::rig_get_caps(id) }.is_null() {
+                return Err(Error::UnknownModel);
+            }
             let handle = NonNull::new(unsafe { raw::rig_init(id) }).ok_or(Error::UnknownModel)?;
             // SAFETY: rig_init succeeded with a registered model and its complete
             // caps. Metadata pointers are library-owned; the copied record lives

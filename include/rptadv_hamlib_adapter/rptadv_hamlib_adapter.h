@@ -49,24 +49,25 @@ enum rptadv_hamlib_selectors {
   RPTADV_HAMLIB_BANDWIDTH_HZ = 4, /**< Receive passband, zero means normal. */
   RPTADV_HAMLIB_RECEIVE_VFO =
       5, /**< Current=0, A=1, B=2, main=3, sub=4, memory=5. */
-  RPTADV_HAMLIB_TRANSMIT_VFO = 6,  /**< Same VFO selectors. */
-  RPTADV_HAMLIB_SPLIT = 7,         /**< Split enable. */
-  RPTADV_HAMLIB_OFFSET_HZ = 8,     /**< Signed repeater shift. */
-  RPTADV_HAMLIB_RIT_HZ = 9,        /**< Receive incremental tuning. */
-  RPTADV_HAMLIB_XIT_HZ = 10,       /**< Transmit incremental tuning. */
-  RPTADV_HAMLIB_POWER_MW = 11,     /**< Established RF power. */
-  RPTADV_HAMLIB_ENCODE_CTCSS = 12, /**< Tenths of hertz, zero disables. */
-  RPTADV_HAMLIB_DECODE_CTCSS = 13, /**< Tenths of hertz, zero disables. */
-  RPTADV_HAMLIB_ENCODE_DCS =
-      14, /**< Actual nine-bit code, normal polarity only. */
-  RPTADV_HAMLIB_DECODE_DCS =
-      15, /**< Actual nine-bit code, normal polarity only. */
+  RPTADV_HAMLIB_TRANSMIT_VFO = 6,    /**< Same VFO selectors. */
+  RPTADV_HAMLIB_SPLIT = 7,           /**< Split enable. */
+  RPTADV_HAMLIB_OFFSET_HZ = 8,       /**< Signed repeater shift. */
+  RPTADV_HAMLIB_RIT_HZ = 9,          /**< Receive incremental tuning. */
+  RPTADV_HAMLIB_XIT_HZ = 10,         /**< Transmit incremental tuning. */
+  RPTADV_HAMLIB_POWER_MW = 11,       /**< Established RF power. */
+  RPTADV_HAMLIB_ENCODE_CTCSS = 12,   /**< Tenths of hertz, zero disables. */
+  RPTADV_HAMLIB_DECODE_CTCSS = 13,   /**< Tenths of hertz, zero disables. */
+  RPTADV_HAMLIB_ENCODE_DCS = 14,     /**< Actual nine-bit DCS code. */
+  RPTADV_HAMLIB_DECODE_DCS = 15,     /**< Actual nine-bit DCS code. */
   RPTADV_HAMLIB_ENCODE_ENABLED = 16, /**< CTCSS encoder enable. */
   RPTADV_HAMLIB_DECODE_ENABLED = 17, /**< CTCSS decoder enable. */
   RPTADV_HAMLIB_PTT = 20, /**< Explicitly selected PTT provider only. */
-  RPTADV_HAMLIB_CARRIER_DETECT = 21,    /**< Rig carrier observation. */
-  RPTADV_HAMLIB_SPLIT_MODE = 22,        /**< Split transmit mode. */
-  RPTADV_HAMLIB_SPLIT_BANDWIDTH_HZ = 23 /**< Split transmit passband. */
+  RPTADV_HAMLIB_CARRIER_DETECT = 21,       /**< Rig carrier observation. */
+  RPTADV_HAMLIB_SPLIT_MODE = 22,           /**< Split transmit mode. */
+  RPTADV_HAMLIB_SPLIT_BANDWIDTH_HZ = 23,   /**< Split transmit passband. */
+  RPTADV_HAMLIB_SIGNAL_STRENGTH_RAW = 112, /**< Native receiver RSSI counts. */
+  RPTADV_HAMLIB_ENCODE_DCS_INVERTED = 113, /**< Invert the transmit DCS code. */
+  RPTADV_HAMLIB_DECODE_DCS_INVERTED = 114  /**< Invert the receive DCS code. */
 };
 
 /** Scalar kinds, separate from native flags and decimal precision. */
@@ -165,6 +166,49 @@ typedef struct rptadv_hamlib_api {
 
 /** Borrow immutable descriptor while the DSO remains loaded. */
 const rptadv_hamlib_api *rptadv_hamlib_api_v1(void);
+
+/** Optional inventory symbol. Return 1 for serial, 0 for another transport,
+ * or a negative adapter error. The index matches ABI-1 model_name. */
+int32_t rptadv_hamlib_model_uses_serial_v1(size_t index);
+/** Optional inventory symbol. Copy a DSO-lifetime manufacturer/model label
+ * using ABI-1 model_name index, success, end and error conventions. */
+int32_t rptadv_hamlib_model_display_name_v1(size_t index,
+                                            rptadv_hamlib_string *out);
+/** Fixed-width serial options. A zero baud is unspecified. Unknown
+ * framing values are UINT32_MAX. */
+typedef struct rptadv_hamlib_serial_options {
+  uint32_t minimum_baud; /**< Inclusive model minimum. */
+  uint32_t maximum_baud; /**< Inclusive model maximum. */
+  uint32_t flags; /**< Bit 0: editable framing. Bit 1: Xcat band and address.
+                     Bit 2: SA818 filters and tail tone. */
+  uint32_t default_baud; /**< Model default when speed is omitted. */
+  uint32_t data_bits;    /**< Default number of data bits. */
+  uint32_t stop_bits;    /**< Default number of stop bits. */
+  uint32_t parity;       /**< None=0, odd=1, even=2, mark=3, space=4. */
+  uint32_t handshake;    /**< None=0, XON/XOFF=1, hardware=2. */
+} rptadv_hamlib_serial_options;
+
+/** Optional inventory symbol. No physical device is opened. The index matches
+ * ABI-1 model_name. Return 0 and populate out when metadata exists, 1 for
+ * nonserial models or catalog end, or a negative adapter error. */
+int32_t
+rptadv_hamlib_model_serial_options_v1(size_t index,
+                                      rptadv_hamlib_serial_options *out);
+
+/** Conservative static inventory capabilities. Consult the live per-connection
+ * setting catalog before sending any command. */
+typedef struct rptadv_hamlib_model_controls {
+  uint64_t
+      modes; /**< Bit positions use the existing coverage mode selectors. */
+  uint64_t flags; /**< Bits 0 to 11: frequency, mode, offset/split frequency,
+                   * TX CTCSS, RX CTCSS, TX DCS, RX DCS, power, channel, signal
+                   * strength, hardware scan, and PTT. */
+} rptadv_hamlib_model_controls;
+
+/** Optional ABI-1 inventory symbol. Uses model_name index conventions and
+ * does not open a physical rig. */
+int32_t rptadv_hamlib_model_controls_v1(size_t index,
+                                        rptadv_hamlib_model_controls *out);
 #ifdef __cplusplus
 }
 #endif
