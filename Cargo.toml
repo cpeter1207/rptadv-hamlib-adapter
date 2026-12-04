@@ -1,9 +1,9 @@
 [package]
 name = "rptadv-hamlib-adapter"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 rust-version = "1.85"
-license = "GPL-2.0-only"
+license = "GPL-2.0-or-later"
 description = "Versioned radio-control boundary to released Hamlib"
 publish = false
 

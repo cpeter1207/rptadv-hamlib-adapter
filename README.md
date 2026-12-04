@@ -18,7 +18,7 @@ and physical owner enforce node RF limits and choose PTT/signaling providers.
 
 The adapter dynamically links the released LGPL-2.1-or-later Hamlib library.
 No Hamlib implementation is bundled. Private bindings are generated from its
-installed headers. The adapter is GPL-2.0-only.
+installed headers. The adapter is GPL-2.0-or-later.
 
 Focused tests use Dummy rigs and loopback transports. They do not qualify a
 physical radio. `QUALITY.md` lists build, developer-documentation, package,
