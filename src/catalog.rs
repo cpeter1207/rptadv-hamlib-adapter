@@ -73,6 +73,12 @@ pub enum Setting {
     NotchFrequency = 110,
     /// Keyer speed in words per minute.
     KeyerSpeed = 111,
+    /// Uncalibrated receiver signal strength from the radio, in native counts.
+    SignalStrength = 112,
+    /// Invert the transmit DCS code on rigs with explicit polarity control.
+    TransmitDcsInverted = 113,
+    /// Invert the receive DCS code on rigs with explicit polarity control.
+    ReceiveDcsInverted = 114,
     /// Antenna number, one-based.
     Antenna = 200,
     /// Noise blanker enable.
@@ -162,6 +168,7 @@ enum Native {
     Level(&'static CStr, bool),
     Function(&'static CStr),
     CarrierDetect,
+    SupplementalOnly(&'static str),
 }
 
 /// Only controls with an actual write operation can enter the setter dispatch.
@@ -327,6 +334,9 @@ const SETTINGS: &[Setting] = &[
     Setting::NoiseReductionLevel,
     Setting::NotchFrequency,
     Setting::KeyerSpeed,
+    Setting::SignalStrength,
+    Setting::TransmitDcsInverted,
+    Setting::ReceiveDcsInverted,
     Setting::Antenna,
     Setting::NoiseBlanker,
     Setting::NoiseReduction,
@@ -353,6 +363,8 @@ impl Setting {
             Self::Power => (K::Unsigned, U::Milliwatts),
             Self::TransmitCtcss | Self::ReceiveCtcss => (K::Decimal, U::Hertz),
             Self::TransmitDcs | Self::ReceiveDcs => (K::Unsigned, U::DcsCode),
+            Self::SignalStrength => (K::Unsigned, U::None),
+            Self::TransmitDcsInverted | Self::ReceiveDcsInverted => (K::Boolean, U::None),
             Self::Mode
             | Self::SplitMode
             | Self::ReceiveVfo
@@ -383,6 +395,42 @@ impl Setting {
             | Self::XitEnabled => (K::Boolean, U::None),
         }
     }
+    pub(crate) fn info(
+        self,
+        readable: bool,
+        writable: bool,
+        (minimum, maximum): (i64, i64),
+        choices: Vec<i64>,
+    ) -> SettingInfo {
+        let (value_kind, units) = self.value_type();
+        let name = match self.native() {
+            Native::Level(_, _) if self == Self::SignalStrength => "signal_strength_raw",
+            Native::Level(name, _) | Native::Function(name) => {
+                name.to_str().expect("closed ASCII catalog name")
+            }
+            Native::Operation(operation) => operation.metadata().0,
+            Native::CarrierDetect => "carrier_detect",
+            Native::SupplementalOnly(name) => name,
+        };
+        let decimal_places = match (value_kind, units) {
+            (ValueKind::Decimal, ValueUnit::Ratio) => 6,
+            (ValueKind::Decimal, ValueUnit::Hertz) => 1,
+            _ => 0,
+        };
+        SettingInfo {
+            setting: self,
+            name,
+            readable,
+            writable,
+            value_kind,
+            units,
+            decimal_places,
+            minimum,
+            maximum,
+            choices,
+        }
+    }
+
     /// Reject unknown selectors rather than exposing native enum values.
     pub fn from_selector(selector: u32) -> Result<Self, Error> {
         SETTINGS
@@ -414,6 +462,9 @@ impl Setting {
             Self::Ptt => O(Operation::Ptt),
             Self::Antenna => O(Operation::Antenna),
             Self::CarrierDetect => Native::CarrierDetect,
+            Self::SignalStrength => L(c"RAWSTR", false),
+            Self::TransmitDcsInverted => Native::SupplementalOnly("encode_dcs_inverted"),
+            Self::ReceiveDcsInverted => Native::SupplementalOnly("decode_dcs_inverted"),
             Self::Power => L(c"RFPOWER", true),
             Self::TransmitToneEnabled => F(c"TONE"),
             Self::ReceiveToneEnabled => F(c"TSQL"),
@@ -459,7 +510,7 @@ pub fn dcs_from_native(code: u32) -> Result<u32, Error> {
     Ok((a << 6) | (b << 3) | c)
 }
 
-fn native_mode(selector: i64) -> Result<u64, Error> {
+pub(crate) fn native_mode(selector: i64) -> Result<u64, Error> {
     let name = MODES
         .get(usize::try_from(selector - 1).map_err(|_| Error::InvalidState)?)
         .ok_or(Error::InvalidState)?;
@@ -629,6 +680,7 @@ impl Rig {
                     }
                     (readable, writable, false)
                 }
+                Native::SupplementalOnly(_) => continue,
                 Native::CarrierDetect => (
                     // SAFETY: this only inspects the installed model's getter.
                     !unsafe { raw::rig_get_function_ptr(self.model, raw::RIG_FUNCTION_GET_DCD) }
@@ -640,7 +692,7 @@ impl Rig {
                     let level = unsafe { raw::rig_parse_level(name.as_ptr()) };
                     (
                         state.has_get_level & level != 0,
-                        state.has_set_level & level != 0,
+                        setting != Setting::SignalStrength && state.has_set_level & level != 0,
                         normalized && setting != Setting::Power,
                     )
                 }
@@ -665,6 +717,7 @@ impl Rig {
                 Setting::Xit => (-state.max_xit, state.max_xit),
                 Setting::Power => (0, u32::MAX as i64),
                 Setting::TransmitDcs | Setting::ReceiveDcs => (0, 511),
+                Setting::SignalStrength => (0, i32::MAX as i64),
                 Setting::TransmitCtcss | Setting::ReceiveCtcss => (0, 3000),
                 Setting::Offset | Setting::IfShift => (-(i32::MAX as i64), i32::MAX as i64),
                 Setting::Antenna => (1, 31),
@@ -747,31 +800,7 @@ impl Rig {
                     .collect(),
                 _ => Vec::new(),
             };
-            let name = match setting.native() {
-                Native::Level(name, _) | Native::Function(name) => {
-                    name.to_str().expect("closed ASCII catalog name")
-                }
-                Native::Operation(operation) => operation.metadata().0,
-                Native::CarrierDetect => "carrier_detect",
-            };
-            result.push(SettingInfo {
-                setting,
-                name,
-                readable,
-                writable,
-                value_kind: setting.value_type().0,
-                units: setting.value_type().1,
-                decimal_places: if normalized {
-                    6
-                } else if matches!(setting, Setting::TransmitCtcss | Setting::ReceiveCtcss) {
-                    1
-                } else {
-                    0
-                },
-                minimum,
-                maximum,
-                choices,
-            });
+            result.push(setting.info(readable, writable, (minimum, maximum), choices));
         }
         Ok(result)
     }
@@ -786,7 +815,7 @@ impl Rig {
             Native::Operation(operation) => Writable::Operation(operation),
             Native::Level(name, normalized) => Writable::Level(name, normalized),
             Native::Function(name) => Writable::Function(name),
-            Native::CarrierDetect => return Err(Error::InvalidState),
+            Native::CarrierDetect | Native::SupplementalOnly(_) => return Err(Error::InvalidState),
         };
         if !info.writable
             || value < info.minimum
@@ -1083,18 +1112,19 @@ impl Rig {
     }
 
     fn get_native(&mut self, setting: Setting) -> Result<i64, Error> {
-        if !self
-            .catalog()?
-            .iter()
-            .any(|item| item.setting == setting && item.readable)
-        {
-            return Err(Error::InvalidState);
-        }
         let handle = self.pointer()?;
         let vfo = raw::RPTADV_VFO_CURRENT;
         // SAFETY: sole owner, valid closed selector, and complete stack outputs.
         unsafe {
             match setting.native() {
+                Native::SupplementalOnly(_) => Err(Error::InvalidState),
+                _ if !self
+                    .catalog()?
+                    .iter()
+                    .any(|item| item.setting == setting && item.readable) =>
+                {
+                    Err(Error::InvalidState)
+                }
                 Native::Level(name, normalized) => {
                     let mut value = raw::value_t { i: 0 };
                     status(raw::rig_get_level(

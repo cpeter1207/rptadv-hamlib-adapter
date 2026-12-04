@@ -96,6 +96,10 @@ fn malformed_or_unspecified_native_tone_tables_do_not_invent_choices() {
 #[test]
 fn dummy_roundtrips_remaining_operational_families() {
     let mut rig = dummy();
+    assert_eq!(
+        rig.get(Setting::TransmitDcsInverted),
+        Err(Error::InvalidState)
+    );
     rig.set_mode_width(1, 0).unwrap();
     rig.set_frequency(146_520_000).unwrap();
     rig.set_split_vfos(1, true, 2).unwrap();

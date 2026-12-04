@@ -3,6 +3,38 @@
 use super::*;
 
 #[test]
+fn metadata_uses_a_model_key_when_the_native_library_supplies_no_label() {
+    let rig = Rig::open("RIG_MODEL_DUMMY", &[]).unwrap();
+    // SAFETY: this rig owns the non-null capability table; changes affect its stack copy.
+    let mut caps = unsafe { *(*rig.pointer().unwrap()).caps };
+    caps.mfg_name = ptr::null();
+    caps.model_name = c"".as_ptr();
+    caps.port_type = raw::RIG_PORT_SERIAL;
+    caps.serial_handshake = u32::MAX;
+    for (native, reported) in [
+        (raw::RIG_PARITY_MARK, 3),
+        (raw::RIG_PARITY_SPACE, 4),
+        (u32::MAX, u32::MAX),
+    ] {
+        caps.serial_parity = native;
+        let metadata = metadata_from_caps("RIG_MODEL_DUMMY", &caps);
+        assert_eq!(metadata.label, "RIG_MODEL_DUMMY");
+        let options = metadata.serial_options.unwrap();
+        assert_eq!(options.parity, reported);
+        assert_eq!(options.handshake, u32::MAX);
+    }
+    if let Some(unavailable) = model_names()
+        .into_iter()
+        .find(|name| model_metadata(name).is_err())
+    {
+        assert!(matches!(
+            Rig::open(unavailable, &[]),
+            Err(Error::UnknownModel)
+        ));
+    }
+}
+
+#[test]
 fn frequency_and_transport_boundaries_reject_inexact_or_unbounded_values() {
     for value in [
         f64::NAN,
