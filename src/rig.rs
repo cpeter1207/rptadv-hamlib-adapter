@@ -100,6 +100,10 @@ pub(crate) fn model_metadata(name: &str) -> Result<ModelMetadata, Error> {
     initialize_frontend();
     // SAFETY: the startup registration retains static capabilities under FRONTEND.
     let caps = unsafe { raw::rig_get_caps(id).as_ref() }.ok_or(Error::UnknownModel)?;
+    Ok(metadata_from_caps(name, caps))
+}
+
+fn metadata_from_caps(name: &str, caps: &raw::rig_caps) -> ModelMetadata {
     let label = [caps.mfg_name, caps.model_name]
         .into_iter()
         .filter_map(|value| {
@@ -157,7 +161,7 @@ pub(crate) fn model_metadata(name: &str) -> Result<ModelMetadata, Error> {
     .fold(0, |bits, (bit, available)| {
         bits | (u64::from(available) << bit)
     });
-    Ok(ModelMetadata {
+    ModelMetadata {
         controls: ModelControls { modes, flags },
         serial_options: (caps.port_type == raw::RIG_PORT_SERIAL).then(|| {
             let maximum_baud = u32::try_from(caps.serial_rate_max).unwrap_or(0);
@@ -185,7 +189,7 @@ pub(crate) fn model_metadata(name: &str) -> Result<ModelMetadata, Error> {
             }
         }),
         label: if label.is_empty() { name.into() } else { label },
-    })
+    }
 }
 
 pub(crate) fn status(result: i32) -> Result<(), Error> {

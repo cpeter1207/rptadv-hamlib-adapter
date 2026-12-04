@@ -168,7 +168,7 @@ impl Radio {
             Setting::Mode => Ok(1), // Fixed FM property, not an EEPROM read.
             Setting::SignalStrength => {
                 let mut reading = None;
-                serial.exchange(b"RSSI?\r\n", b'\n', |line| {
+                serial.exchange(b"RSSI?\r\n", b'\n', &mut |line| {
                     let line = line.strip_suffix(b"\r\n").ok_or(PROTOCOL)?;
                     let Some(value) = line
                         .strip_prefix(b"RSSI=")
@@ -261,7 +261,7 @@ impl Radio {
 
 impl Serial {
     fn sa818_ack(&mut self, command: &str, prefix: &[u8]) -> Result<(), Error> {
-        self.exchange(format!("{command}\r\n").as_bytes(), b'\n', |line| {
+        self.exchange(format!("{command}\r\n").as_bytes(), b'\n', &mut |line| {
             let line = line.strip_suffix(b"\r\n").ok_or(PROTOCOL)?;
             let Some(status) = line.strip_prefix(prefix) else {
                 return Ok(false);
@@ -274,3 +274,7 @@ impl Serial {
         })
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests;

@@ -182,16 +182,19 @@ impl ModelEntry {
     }
 }
 
+fn with_supplemental_models(mut names: Vec<&'static str>) -> Vec<&'static str> {
+    for name in serial_models::NAMES {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn models() -> &'static [ModelEntry] {
     static MODELS: OnceLock<Vec<ModelEntry>> = OnceLock::new();
     MODELS.get_or_init(|| {
-        let mut names = model_names();
-        for name in serial_models::NAMES {
-            if !names.contains(name) {
-                names.push(name);
-            }
-        }
-        names
+        with_supplemental_models(model_names())
             .into_iter()
             .map(|name| ModelEntry {
                 name,

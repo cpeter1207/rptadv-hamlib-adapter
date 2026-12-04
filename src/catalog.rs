@@ -1112,18 +1112,19 @@ impl Rig {
     }
 
     fn get_native(&mut self, setting: Setting) -> Result<i64, Error> {
-        if !self
-            .catalog()?
-            .iter()
-            .any(|item| item.setting == setting && item.readable)
-        {
-            return Err(Error::InvalidState);
-        }
         let handle = self.pointer()?;
         let vfo = raw::RPTADV_VFO_CURRENT;
         // SAFETY: sole owner, valid closed selector, and complete stack outputs.
         unsafe {
             match setting.native() {
+                Native::SupplementalOnly(_) => Err(Error::InvalidState),
+                _ if !self
+                    .catalog()?
+                    .iter()
+                    .any(|item| item.setting == setting && item.readable) =>
+                {
+                    Err(Error::InvalidState)
+                }
                 Native::Level(name, normalized) => {
                     let mut value = raw::value_t { i: 0 };
                     status(raw::rig_get_level(
@@ -1159,7 +1160,6 @@ impl Rig {
                     ))?;
                     Ok(i64::from(value != 0))
                 }
-                Native::SupplementalOnly(_) => Err(Error::InvalidState),
                 Native::CarrierDetect => {
                     let mut value = 0;
                     status(raw::rig_get_dcd(handle, vfo, &mut value))?;

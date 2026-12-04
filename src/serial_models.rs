@@ -149,21 +149,16 @@ impl Serial {
         let fd = file.as_raw_fd();
         // SAFETY: tcgetattr initializes the live TTY's termios record before use.
         let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
-        if unsafe { libc::tcgetattr(fd, &mut settings) } != 0 {
-            return Err(IO);
-        }
+        native_status(unsafe { libc::tcgetattr(fd, &mut settings) })?;
         // SAFETY: settings and the live descriptor remain valid throughout configuration.
         unsafe {
             libc::cfmakeraw(&mut settings);
             settings.c_iflag &= !(libc::IXON | libc::IXOFF | libc::IXANY);
             settings.c_cflag &= !(libc::CRTSCTS | libc::CSTOPB);
             settings.c_cflag |= libc::CLOCAL | libc::CREAD;
-            if libc::cfsetispeed(&mut settings, speed) != 0
-                || libc::cfsetospeed(&mut settings, speed) != 0
-                || libc::tcsetattr(fd, libc::TCSANOW, &settings) != 0
-            {
-                return Err(IO);
-            }
+            native_status(libc::cfsetispeed(&mut settings, speed))?;
+            native_status(libc::cfsetospeed(&mut settings, speed))?;
+            native_status(libc::tcsetattr(fd, libc::TCSANOW, &settings))?;
         }
         Ok(Self {
             file,
@@ -179,75 +174,48 @@ impl Serial {
             events,
             revents: 0,
         };
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(TIMEOUT);
-            }
+        wait_for_ready(deadline, &mut |timeout| {
             // SAFETY: poll receives one initialized file-descriptor record.
-            let ready = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as i32) };
-            if ready > 0 {
-                return if poll.revents & events != 0 {
-                    Ok(())
-                } else {
-                    Err(IO)
-                };
-            }
-            if ready == 0 {
-                return Err(TIMEOUT);
-            }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return Err(IO);
-            }
-        }
+            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+            poll_ready(ready, poll.revents, events, io::Error::last_os_error)
+        })
     }
 
     fn exchange(
         &mut self,
         bytes: &[u8],
         delimiter: u8,
-        mut accept: impl FnMut(&[u8]) -> Result<bool, Error>,
+        accept: &mut dyn FnMut(&[u8]) -> Result<bool, Error>,
     ) -> Result<(), Error> {
-        for sent in 0..=self.retries {
+        let mut retries = self.retries;
+        loop {
             // SAFETY: the file is an open TTY and only this owner accesses it.
-            if unsafe { libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH) } != 0 {
-                return Err(IO);
-            }
+            native_status(unsafe { libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH) })?;
             let mut remaining = bytes;
             let deadline = Instant::now() + self.timeout * (1 + self.read_retries);
             while !remaining.is_empty() {
                 self.wait(libc::POLLOUT, deadline)?;
-                match self.file.write(remaining) {
-                    Ok(0) => return Err(IO),
-                    Ok(count) => remaining = &remaining[count..],
-                    Err(error) if temporary(&error) => {}
-                    Err(_) => return Err(IO),
-                }
+                let count = transfer(self.file.write(remaining))?;
+                remaining = &remaining[count..];
             }
-            match self.reply(delimiter, deadline, &mut accept) {
-                Err(error) if error == TIMEOUT && sent < self.retries => {}
+            match self.reply(delimiter, deadline, accept) {
+                Err(TIMEOUT) if retries != 0 => retries -= 1,
                 result => return result,
             }
         }
-        Err(TIMEOUT)
     }
 
     fn reply(
         &mut self,
         delimiter: u8,
         deadline: Instant,
-        accept: &mut impl FnMut(&[u8]) -> Result<bool, Error>,
+        accept: &mut dyn FnMut(&[u8]) -> Result<bool, Error>,
     ) -> Result<(), Error> {
         let mut frame = Vec::with_capacity(64);
         let mut input = [0u8; 64];
         loop {
             self.wait(libc::POLLIN, deadline)?;
-            let count = match self.file.read(&mut input) {
-                Ok(0) => return Err(IO),
-                Ok(count) => count,
-                Err(error) if temporary(&error) => continue,
-                Err(_) => return Err(IO),
-            };
+            let count = transfer(self.file.read(&mut input))?;
             for &byte in &input[..count] {
                 if frame.len() == 256 {
                     return Err(PROTOCOL);
@@ -265,7 +233,7 @@ impl Serial {
 
     fn kenwood(&mut self, command: &str) -> Result<(), Error> {
         let prefix = command.split_once(' ').ok_or(PROTOCOL)?.0.as_bytes();
-        self.exchange(command.as_bytes(), b'\r', |frame| {
+        self.exchange(command.as_bytes(), b'\r', &mut |frame| {
             let frame = frame.strip_suffix(b"\r").ok_or(PROTOCOL)?;
             if matches!(frame, b"?" | b"N") {
                 return Err(REJECTED);
@@ -280,7 +248,7 @@ impl Serial {
         let mut request = vec![0xfe, 0xfe, address, 0xe0];
         request.extend_from_slice(command);
         request.push(0xfd);
-        self.exchange(&request, 0xfd, |frame| match frame {
+        self.exchange(&request, 0xfd, &mut |frame| match frame {
             [0xfe, 0xfe, 0xe0, from, code @ (0xfb | 0xfa), 0xfd] if *from == address => {
                 if *code == 0xfb {
                     Ok(true)
@@ -293,11 +261,53 @@ impl Serial {
     }
 }
 
-fn temporary(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    )
+fn native_status(status: i32) -> Result<(), Error> {
+    if status == 0 { Ok(()) } else { Err(IO) }
+}
+
+fn wait_for_ready(
+    deadline: Instant,
+    check: &mut dyn FnMut(i32) -> Result<bool, Error>,
+) -> Result<(), Error> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TIMEOUT);
+        }
+        if check(remaining.as_millis().max(1) as i32)? {
+            return Ok(());
+        }
+    }
+}
+
+fn poll_ready(
+    ready: i32,
+    received: i16,
+    requested: i16,
+    last_error: fn() -> io::Error,
+) -> Result<bool, Error> {
+    match ready {
+        0 => Err(TIMEOUT),
+        1.. => (received & requested != 0).then_some(true).ok_or(IO),
+        _ if last_error().kind() == io::ErrorKind::Interrupted => Ok(false),
+        _ => Err(IO),
+    }
+}
+
+fn transfer(result: io::Result<usize>) -> Result<usize, Error> {
+    match result {
+        Ok(0) => Err(IO),
+        Ok(count) => Ok(count),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(0)
+        }
+        Err(_) => Err(IO),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -512,8 +522,10 @@ impl SerialRig {
             return radio.set(serial, setting, value);
         }
         use Setting::*;
+        if self.model == Model::Tm271 && matches!(setting, ReceiveCtcss | ReceiveToneEnabled) {
+            return Err(UNSUPPORTED);
+        }
         let mut next = self.tuning;
-        let previous = self.tuning;
         match setting {
             Mode => return self.set_mode_width(value, 0),
             Bandwidth => {
@@ -523,9 +535,7 @@ impl SerialRig {
             ReceiveFrequency => next.receive = value,
             Offset if (-29_950_000..=29_950_000).contains(&value) => next.offset = value,
             Offset => return Err(Error::InvalidState),
-            TransmitCtcss | ReceiveCtcss
-                if self.model != Model::Tm271 || setting == TransmitCtcss =>
-            {
+            TransmitCtcss | ReceiveCtcss => {
                 let side = usize::from(setting == ReceiveCtcss);
                 if value == 0 {
                     next.enabled[side] = false;
@@ -535,9 +545,7 @@ impl SerialRig {
                     return Err(Error::InvalidState);
                 }
             }
-            TransmitToneEnabled | ReceiveToneEnabled
-                if self.model != Model::Tm271 || setting == TransmitToneEnabled =>
-            {
+            TransmitToneEnabled | ReceiveToneEnabled => {
                 let side = usize::from(setting == ReceiveToneEnabled);
                 next.enabled[side] = match value {
                     0 => false,
@@ -556,19 +564,17 @@ impl SerialRig {
             return Err(Error::InvalidState);
         }
         let tuning = matches!(setting, ReceiveFrequency | Offset);
-        let tones = [0, 1].map(|side| {
-            if next.enabled[side] {
-                next.tone[side]
-            } else {
-                0
-            }
-        });
-        let prior_tones = [0, 1].map(|side| {
-            if previous.enabled[side] {
-                previous.tone[side]
-            } else {
-                0
-            }
+        let tone_side = match setting {
+            TransmitCtcss | TransmitToneEnabled => Some(0),
+            ReceiveCtcss | ReceiveToneEnabled => Some(1),
+            _ => None,
+        };
+        // Remember a different configured tone while disabled without programming
+        // the radio. Explicit enables, disables and zero-tone requests are writes.
+        let tone_write = tone_side.filter(|&side| {
+            matches!(setting, TransmitToneEnabled | ReceiveToneEnabled)
+                || next.enabled[side]
+                || value == 0
         });
         if self.model == Model::Xcat {
             let addr = self.address;
@@ -589,32 +595,23 @@ impl SerialRig {
                 }
                 serial.civ(addr, &frequency)?;
             }
-            for (side, tone) in tones.into_iter().enumerate() {
-                if tone != prior_tones[side]
-                    || matches!(
-                        (setting, side),
-                        (TransmitToneEnabled, 0) | (ReceiveToneEnabled, 1)
-                    )
-                    || matches!((setting, side), (TransmitCtcss, 0) | (ReceiveCtcss, 1))
-                        && (tone != 0 || value == 0)
-                {
-                    serial.civ(
-                        addr,
-                        &[
-                            0x1b,
-                            side as u8,
-                            decimal_byte(tone / 100),
-                            decimal_byte(tone),
-                        ],
-                    )?;
-                }
+            if let Some(side) = tone_write {
+                let tone = if next.enabled[side] {
+                    next.tone[side]
+                } else {
+                    0
+                };
+                serial.civ(
+                    addr,
+                    &[
+                        0x1b,
+                        side as u8,
+                        decimal_byte(tone / 100),
+                        decimal_byte(tone),
+                    ],
+                )?;
             }
-        } else if tuning
-            || tones != prior_tones
-            || matches!(setting, TransmitToneEnabled | ReceiveToneEnabled)
-            || matches!(setting, TransmitCtcss) && (tones[0] != 0 || value == 0)
-            || matches!(setting, ReceiveCtcss) && (tones[1] != 0 || value == 0)
-        {
+        } else if tuning || tone_write.is_some() {
             let codes = next.tone.map(|tone| {
                 self.model
                     .tones()
@@ -680,3 +677,7 @@ fn sa818_filters(value: &str) -> Result<[bool; 3], Error> {
     let [emphasis, high_pass, low_pass] = options;
     Ok([emphasis?, high_pass?, low_pass?])
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests;

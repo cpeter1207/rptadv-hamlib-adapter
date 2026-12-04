@@ -236,6 +236,17 @@ fn c_dummy_owner_copies_capabilities_and_operates_through_every_entry() {
 
 #[test]
 fn supplemental_models_are_visible_through_the_versioned_catalog() {
+    let mut registered = vec!["RIG_MODEL_DUMMY", "RIG_MODEL_XCAT"];
+    registered.extend(
+        serial_models::NAMES
+            .iter()
+            .copied()
+            .filter(|name| *name != "RIG_MODEL_XCAT"),
+    );
+    assert_eq!(
+        with_supplemental_models(vec!["RIG_MODEL_DUMMY", "RIG_MODEL_XCAT"]),
+        registered
+    );
     let mut names = std::collections::BTreeMap::new();
     for at in 0..model_count() {
         let mut model = span("");
@@ -373,6 +384,9 @@ fn supplemental_serial_settings_reject_invalid_options_before_opening_a_device()
         ("RIG_MODEL_TM271", &[("serial_speed", "115200")], -6),
         ("RIG_MODEL_TM271", &[("serial_speed", "12345")], -1002),
         ("RIG_MODEL_TM271", &[("xcat_band", "2m")], -1002),
+        ("RIG_MODEL_TM271", &[("sa818_filters", "off,on,off")], -1002),
+        ("RIG_MODEL_TM271", &[("sa818_tail_tone", "off")], -1002),
+        ("RIG_MODEL_TM271", &[("civaddr", "0x20")], -1002),
         ("RIG_MODEL_TM271", &[("data_bits", "7")], -1002),
         ("RIG_MODEL_TM271", &[("ptt_type", "RTS")], -1002),
         ("RIG_MODEL_XCAT", &[], -1002),
@@ -520,6 +534,8 @@ fn supplemental_fm_controls_follow_model_wire_transcripts() {
                 assert_eq!(set_mode_width(context, 1, 0), 0);
                 if model == "RIG_MODEL_SA818U" {
                     assert_eq!(set_mode_width(context, 1, 25_000), 0);
+                } else if model != "RIG_MODEL_SA818V" {
+                    assert_eq!(set(context, 3, 1), 0);
                 }
                 assert_eq!(set_mode_width(context, 0, 0), -1003);
                 let mut limits: RangeRecord = mem::zeroed();
@@ -604,6 +620,7 @@ fn supplemental_fm_controls_follow_model_wire_transcripts() {
             (8, -5_000_000, -1003),
             (13, 885, -4),
             (17, 1, -4),
+            (20, 1, -4),
         ],
     );
 
@@ -624,6 +641,12 @@ fn supplemental_fm_controls_follow_model_wire_transcripts() {
             (b"VMC 0,0\r", b"VMC\r"),
             (b"VW 2,00146506250,1,1,0,0,1,,09,,09,000600000\r", b"VW\r"),
             (b"RBN 2\r", b"RBN\r"),
+            (b"VMC 0,0\r", b"VMC\r"),
+            (b"VW 2,00146506250,1,1,0,0,1,,09,,09,000600000\r", b"VW\r"),
+            (b"RBN 2\r", b"RBN\r"),
+            (b"VMC 0,0\r", b"VMC\r"),
+            (b"VW 2,00146506250,1,1,0,0,0,,09,,09,000600000\r", b"VW\r"),
+            (b"RBN 2\r", b"RBN\r"),
         ],
         &[
             (1, 445_975_000, 0),
@@ -637,6 +660,8 @@ fn supplemental_fm_controls_follow_model_wire_transcripts() {
             (4, -1, -1003),
             (4, 12_500, -1003),
             (17, 2, -1003),
+            (13, 885, 0),
+            (17, 0, 0),
         ],
     );
 
@@ -661,7 +686,10 @@ fn supplemental_fm_controls_follow_model_wire_transcripts() {
                 b"\xfe\xfe\x20\xe0\x1b\x00\x08\x85\xfd",
                 b"\xfe\xfe\xe0\x20\xfb\xfd",
             ),
-            (b"\xfe\xfe\x20\xe0\x08\x01\xfd", b"\xfe\xfe\xe0\x20\xfa\xfd"),
+            (
+                b"\xfe\xfe\x20\xe0\x08\x01\xfd",
+                b"\xfe\xfe\xe0\x21\xfa\xfd\xfe\xfe\xe0\x20\xfa\xfd",
+            ),
             (b"\xfe\xfe\x20\xe0\x08\x01\xfd", b"\xfe\xfe\xe0\x20\xfb\xfd"),
             (
                 b"\xfe\xfe\x20\xe0\xaa\x06\xc0\x27\x09\x00\xfd",
