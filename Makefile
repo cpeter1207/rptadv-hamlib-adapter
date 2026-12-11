@@ -54,7 +54,7 @@ QUALITY_LAUNCHER = tools/run-in-quality-container.sh
 SONAME_RUSTFLAGS = $(RUSTFLAGS) -C link-arg=-Wl,-soname,$(LIBRARY_BASENAME).so.$(SOVERSION)
 
 .PHONY: all quality lint static-analysis docs rustdoc test coverage install install-check \
-	debian-package-check dist distcheck platform-verify ci quality-image container-coverage clean FORCE
+	debian-package-check dist dist-contents-check distcheck platform-verify ci quality-image container-coverage clean FORCE
 
 all: $(LIBRARY_VERSIONED) $(LIBRARY_SONAME) $(LIBRARY_LINK)
 
@@ -151,10 +151,11 @@ install-check: all
 		-Wl,-rpath,$(CURDIR)/build/stage/usr/lib -o build/stage/descriptor-smoke
 	LD_LIBRARY_PATH="$(CURDIR)/build/stage/usr/lib:$$LD_LIBRARY_PATH" build/stage/descriptor-smoke
 
-debian-package-check: dist
+# Reuse the clean archive tree built by dpkg for its staged-install check.
+debian-package-check: dist-contents-check
 	rm -rf $(DEBIAN_SOURCE_PARENT) $(DEBIAN_STAGE)
 	mkdir -p $(DEBIAN_SOURCE_PARENT)
-	build_root=$$(mktemp -d); \
+	set -e; build_root=$$(mktemp -d); \
 	trap 'rm -rf "$$build_root"' EXIT; \
 	tar -C "$$build_root" -xzf build/$(PACKAGE)-$(PACKAGE_VERSION).tar.gz; \
 	source_dir="$$build_root/$(PACKAGE)-$(PACKAGE_VERSION)"; \
@@ -162,7 +163,9 @@ debian-package-check: dist
 		"$$source_dir"/debian/copyright "$$source_dir"/debian/*.docs \
 		"$$source_dir"/debian/*.install "$$source_dir"/debian/source/*; \
 	chmod 0755 "$$source_dir"/debian/rules; \
-	cd "$$source_dir" && dpkg-buildpackage -us -uc -b; \
+	cd "$$source_dir"; \
+	dpkg-buildpackage -us -uc -b; \
+	$(MAKE) install-check; \
 	cp "$$build_root"/*.deb "$(DEBIAN_OUTPUT_DIR)/"
 	test -f "$(DEBIAN_RUNTIME_DEB)"
 	test -f "$(DEBIAN_DEV_DEB)"
@@ -192,15 +195,17 @@ dist: | build
 		.dockerignore AGENTS.md Cargo.lock Cargo.toml build.rs wrapper.h COPYING Doxyfile Makefile QUALITY.md README.md \
 		rptadv_hamlib_adapter.pc.in rust-toolchain.toml containers debian include src tests tools
 
-distcheck: dist
+dist-contents-check: dist
 	! tar -tzf build/$(PACKAGE)-$(PACKAGE_VERSION).tar.gz | \
 		grep -E '/debian/(\.debhelper/|debhelper-build-stamp$$|files$$|tmp/|librptadv-hamlib-adapter([0-9]+|-dev)/|.*\.(substvars|debhelper\.log)$$)'
+
+distcheck: dist-contents-check
 	rm -rf build/dist-unpacked
 	mkdir -p build/dist-unpacked
 	tar -C build/dist-unpacked -xzf build/$(PACKAGE)-$(PACKAGE_VERSION).tar.gz
 	$(MAKE) -C build/dist-unpacked/$(PACKAGE)-$(PACKAGE_VERSION) install-check
 
-platform-verify: test install-check debian-package-check distcheck
+platform-verify: test install-check debian-package-check
 
 ci: quality platform-verify
 
